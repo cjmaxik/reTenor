@@ -275,6 +275,8 @@
 
   // In-flight uploads: media_id -> state; removed once terminal.
   const nativeUploads = new Map();
+  // Dead native media_id -> replacement media_id, for send-time swapping.
+  const replacements = new Map();
 
   function pendingResponse(mediaId) {
     return jsonResponse({
@@ -283,12 +285,13 @@
     });
   }
 
-  function runFallback(entry) {
+  function runFallback(entry, mediaId) {
     entry.mode = "fallback";
     console.debug("[reTenor] fallback start", entry.sourceUrl.slice(0, 70));
     showToast("X couldn't fetch this GIF — uploading as file…");
     uploadAsFile(entry.sourceUrl, (id) => {
       entry.fallbackMediaId = id;
+      replacements.set(mediaId, id); // composer keeps INIT's id; swap at send
       console.debug("[reTenor] fallback media_id", id);
     })
       .then((fin) => {
@@ -381,7 +384,7 @@
                   "failed -> takeover",
                 );
                 entry.originalFailure = json;
-                runFallback(entry);
+                runFallback(entry, mediaId);
                 return pendingResponse(mediaId);
               }
               if (state === "succeeded") nativeUploads.delete(mediaId);
@@ -444,8 +447,21 @@
       }
     }
 
+    // The composer keeps the media id from INIT even after our takeover;
+    // swap dead ids for their replacements in outgoing request bodies.
+    if (typeof init?.body === "string" && replacements.size) {
+      let next = init.body;
+      for (const [dead, live] of replacements) {
+        if (next.includes(dead)) next = next.replaceAll(dead, live);
+      }
+      if (next !== init.body) {
+        console.debug("[reTenor] swapped dead media id in request body");
+        init = { ...init, body: next };
+      }
+    }
+
     const match = matchUrl(url);
-    if (!match) return _fetch.apply(this, arguments);
+    if (!match) return _fetch(input, init);
 
     // Kick off the Tenor fetch in parallel with X's own request
     const tenorPromise = requestTenor(match);
@@ -453,7 +469,7 @@
     // X request failed (e.g. CF challenge) — keep Tenor-only results
     let origResponse = {};
     try {
-      const origFetch = await _fetch.apply(this, arguments);
+      const origFetch = await _fetch(input, init);
       origResponse = await origFetch.json();
     } catch {}
 
