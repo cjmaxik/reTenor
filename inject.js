@@ -81,13 +81,25 @@
 
   // ---- Big-GIF upload fallback ----
   // X's backend fetches picker GIFs from source_url and fails on large ones.
-  // Let X try natively; if its STATUS polls report failed, upload the bytes
-  // ourselves (chunked) and answer the polls with our status.
+  // Let X try natively; if its STATUS polls report failed, upload the bytes ourselves (chunked) and answer the polls with our status.
   const UPLOAD_HOST = "upload.x.com";
-  // Twitter's public web bearer (ships in x.com's bundle); only works paired
-  // with the logged-in user's ct0 cookie.
-  const BEARER =
-    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+  // Twitter's public web bearer, retrieved from X's own authenticated requests.
+  let bearerToken = null;
+
+  function getBearer(url, headers) {
+    if (bearerToken || !headers) return;
+    try {
+      const host = new URL(url, location.origin).hostname;
+      if (!/(^|\.)x\.com$/.test(host) && !/(^|\.)twitter\.com$/.test(host))
+        return;
+      const value = new Headers(headers).get("authorization");
+      if (value?.startsWith("Bearer ")) {
+        bearerToken = value;
+        console.debug("[reTenor] bearer cached");
+      }
+    } catch {}
+  }
+
   const CHUNK_SIZE = 5 * 1024 * 1024;
 
   function csrfToken() {
@@ -97,10 +109,10 @@
 
   function uploadHeaders() {
     const h = {
-      authorization: `Bearer ${BEARER}`,
       "x-twitter-active-user": "yes",
       "x-twitter-auth-type": "OAuth2Session",
     };
+    if (bearerToken) h.authorization = bearerToken;
     const ct0 = csrfToken();
     if (ct0) h["x-csrf-token"] = ct0;
     return h;
@@ -123,8 +135,7 @@
     }
   }
 
-  // Chunked upload; resolves with the FINALIZE JSON. onMediaId fires as soon
-  // as the media_id is known, so in-flight STATUS polls can be answered.
+  // Chunked upload; resolves with the FINALIZE JSON. onMediaId fires as soon as the media_id is known, so in-flight STATUS polls can be answered.
   async function uploadAsFile(sourceUrl, onMediaId) {
     const base = `https://${UPLOAD_HOST}/i/media/upload.json`;
     const headers = uploadHeaders();
@@ -171,8 +182,7 @@
     });
   }
 
-  // Toasts ride X's own Sonner Toaster: DFS the React tree once for the
-  // mounted Toaster (props.toastOptions) and push into its toasts state.
+  // Toasts ride X's own Sonner Toaster: DFS the React tree once for the mounted Toaster (props.toastOptions) and push into its toasts state.
   let toasterDispatch = null;
   let toasterId = null;
   let toastSeq = 0;
@@ -304,6 +314,7 @@
   const _fetch = window.fetch;
   window.fetch = async function (input, init) {
     const url = input.url || input.href || String(input);
+    getBearer(url, init?.headers ?? input?.headers);
 
     if (isUploadUrl(url)) {
       try {
@@ -377,9 +388,8 @@
               return res;
             }
 
-            // While uploading, answer pending (STATUS on an unfinalized id
-            // 404s!); after finalize, mirror our upload's status — its body
-            // carries our media_id, so the app adopts it.
+            // While uploading, answer pending (STATUS on an unfinalized id 404s!);
+            // after finalize, mirror our upload's status — its body carries our media_id, so the app adopts it.
             if (entry.error) {
               console.debug(
                 "[reTenor] STATUS",
