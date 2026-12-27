@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "reTenor",
-  "version": "1.4.1",
-  "description": "Adds Tenor GIFs to Twitter search",
-  "permissions": [""],
+  "name": "reTenorX",
+  "version": "1.6.2",
+  "description": "Adds Tenor back to X/Twitter GIF search and chat.",
+  "permissions": [],
   "host_permissions": [
     "https://api.tenor.com/*",
     "https://x.com/*",
@@ -33,7 +33,7 @@
   ],
   "browser_specific_settings": {
     "gecko": {
-      "id": "retenor@lunascape.gay",
+      "id": "webstore@cjmaxik.com",
       "data_collection_permissions": {
         "required": ["none"]
       },

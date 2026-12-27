@@ -1,29 +1,31 @@
-# reTenor for Twitter
+# reTenorX for X/Twitter
 
-This extension replaces Twitter's GIF search with results from Tenor and Giphy. Tenor is shutting down their API on June 30th, 2026, so Twitter will no longer be able to search for GIFs on Tenor. This extension will restore that functionality by using the mobile API since [Google has stated the app will still work](https://support.google.com/tenor/answer/10455265#zippy=%2Chow-will-this-affect-users).
+- Adds Tenor GIFs back to X/Twitter search alongside the native ones.
+- Makes the best effort to use the most high-quality one.
+- Uploads the GIF directly if native picker fails.
 
-Please open an issue for any bugs
+The Tenor functionality comes from the [mobile API](https://support.google.com/tenor/answer/10455265#zippy=%2Chow-will-this-affect-users).
 
-I have a similar project for Vencord called [tenorGifSearch](https://github.com/Lunascaped/tenorGifSearch)
+## Installation
 
-Icon made by [BlobMedia](https://youtube.com/@blob8556)
+For now, the extension is not available in Chrome or Firefox stores. Download the ZIP file from Releases page, extract it to a folder. Then, follow the instructions below.
 
-![Comparison](comparison.png "A screenshot comparing the Twitter gif search results with and without reTenor.")
+### Chrome / Chromium
 
-## For Installation
-
-### Chrome
-1. Install the extension from [the Chrome Web Store.](https://chromewebstore.google.com/detail/retenor/ljbgbggcgplnjehnjjhbpgajdjaejoml)
-2. Have fun!
+1. Open `chrome://extensions`.
+2. Enable **Developer mode** (toggle in the top-right corner).
+3. Click **Load unpacked** and select the extracted folder (the one containing `manifest.json`).
 
 ### Firefox
 
-1. Install the extension from [the Firefox Addon Store.](https://addons.mozilla.org/en-US/firefox/addon/retenor/)
-2. Have fun!
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and select `manifest.json` inside the extracted folder.
+> Temporary add-ons are unloaded when Firefox restarts — load it again after each restart.
 
+## Limitations
 
-### Please leave a star :)
+1. Only supports the new verison of X frontend.
 
-Follow me on twitter: [@Lunascaped](https://twitter.com/Lunascaped)
+## Original extension
 
-Please go to [gaq9.com](https://gaq9.com)
+Originally created by [@Lunascaped](https://twitter.com/Lunascaped) as [reTenor](https://github.com/Lunascaped/reTenor). Icon made by [BlobMedia](https://youtube.com/@blob8556).

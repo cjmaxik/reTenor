@@ -1,5 +1,7 @@
 const TENOR_API_URL = "https://api.tenor.com/v1";
 const TENOR_API_KEY = "3Z0688EVWYKH";
+const TENOR_PAGE_LIMIT = "50"; // Tenor caps pages at 50 results
+const TENOR_PAGES = 5; // pages to preload per request; X's picker never paginates on its own
 const EMPTY_GIF = {
   url: "",
   width: 0,
@@ -9,158 +11,103 @@ const EMPTY_GIF = {
   still_image_url: "",
 };
 
-const FILE_SIZE_LIMIT = 15000000; // a bit less than 15 MB bcuz X kinda sucks
+// X rejects GIF uploads over 15 MiB (maxFileSizeExceeded on INIT).
+const FILE_SIZE_LIMIT = 15728640;
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.product === "chat") {
-    if (msg.action === "trending") {
-      fetchChatTrending().then(sendResponse);
-      return true;
-    }
+  if (msg?.product !== "chat" && msg?.product !== "timeline") return;
+  if (msg.action !== "trending" && msg.action !== "search") return;
 
-    if (msg.action === "search") {
-      fetchChatSearch(msg.query || "").then(sendResponse);
-      return true;
-    }
-  }
-
-  if (msg.product === "timeline") {
-    if (msg.action === "trending") {
-      fetchTimelineTrending().then(sendResponse);
-      return true;
-    }
-
-    if (msg.action === "search") {
-      fetchTimelineSearch(msg.query || "").then(sendResponse);
-      return true;
-    }
-  }
+  fetchGifResponse(msg.product, msg.action, msg.query || "").then(sendResponse);
+  return true;
 });
 
 async function fetchTenorSearch(query) {
-  const params = new URLSearchParams({
-    key: TENOR_API_KEY,
-    q: query || "",
-    limit: "50",
-    media_filter: "default",
-  });
-  const res = await fetch(`${TENOR_API_URL}/search?${params}`);
-  return res.json();
+  const items = [];
+  let pos = "";
+
+  for (let page = 0; page < TENOR_PAGES; page++) {
+    const params = new URLSearchParams({
+      key: TENOR_API_KEY,
+      q: query || "",
+      limit: TENOR_PAGE_LIMIT,
+      media_filter: "default",
+    });
+    if (pos) params.set("pos", pos);
+
+    let data;
+    try {
+      const res = await fetch(`${TENOR_API_URL}/search?${params}`);
+      data = await res.json();
+    } catch {
+      break; // keep whatever pages we already have
+    }
+
+    const results = data.results || [];
+
+    items.push(...results);
+    pos = data.next;
+
+    if (!pos || !results.length) break;
+  }
+
+  return { results: items };
 }
 
-async function fetchChatTrending() {
-  let items = [];
-
-  try {
-    const data = await fetchTenorSearch();
-    items = transformChatGifItems(data);
-  } catch {}
-
-  return {
-    data: {
-      gif_enumerate_category_slice: {
-        __typename: "GifEnumerateCategorySlice",
-        items,
-      },
-    },
-  };
-}
-
-async function fetchTimelineTrending() {
-  let items = [];
-
-  try {
-    const data = await fetchTenorSearch();
-    items = transformTimelineGifItems(data);
-  } catch {}
-
-  return {
-    data: {
-      gif_enumerate_category_slice: {
-        items,
-      },
-    },
-  };
-}
-
-async function fetchChatSearch(query) {
+async function fetchGifResponse(product, action, query) {
   let items = [];
 
   try {
     const data = await fetchTenorSearch(query);
-    items = transformChatGifItems(data);
+    items = transformGifItems(data, product === "chat");
   } catch {}
 
-  return {
-    data: {
-      gif_search_slice: {
-        __typename: "GifSearchSlice",
-        items,
-      },
-    },
-  };
+  const trending = action === "trending";
+  const slice = trending ? "gif_enumerate_category_slice" : "gif_search_slice";
+  const payload = { items };
+
+  // Chat slices carry __typename; timeline slices don't
+  if (product === "chat") {
+    payload.__typename = trending
+      ? "GifEnumerateCategorySlice"
+      : "GifSearchSlice";
+  }
+
+  return { data: { [slice]: payload } };
 }
 
-async function fetchTimelineSearch(query) {
-  let items = [];
-
-  try {
-    const data = await fetchTenorSearch(query);
-    items = transformTimelineGifItems(data);
-  } catch {}
-
-  return {
-    data: {
-      gif_search_slice: {
-        items,
-      },
-    },
-  };
-}
-
-function transformChatGifItems(tenor) {
+function transformGifItems(tenor, chat) {
   return (tenor.results || []).map((r) => {
-    const { gif, thumbnail_images } = selectBestMediaForResult(r);
-    const item = {
-      __typename: "GifItem",
-      full_image: {
-        __typename: "GifImage",
-        height: gif.height,
-        url: gif.url,
-        width: gif.width,
-      },
-      id: `tenor_${r.id}`,
-      preview_image: {
-        __typename: "GifImage",
-        height: gif.height,
-        url: gif.url,
-        width: gif.width,
-      },
-      thumbnail_images: thumbnail_images.map((img) => ({
-        __typename: "GifImage",
-        url: img.url,
-      })),
-    };
-    console.log("gif item:", JSON.stringify(item, null, 2));
-    return item;
-  });
-}
+    const { gif, thumbnails } = selectBestMediaForResult(r);
 
-function transformTimelineGifItems(tenor) {
-  return (tenor.results || []).map((r) => {
-    const { gif, thumbnail_images } = selectBestMediaForResult(r);
     const item = {
       full_image: {
-        height: gif.height,
         url: gif.url,
         width: gif.width,
+        height: gif.height,
       },
       id: `tenor_${r.id}`,
-      thumbnail_images: thumbnail_images.map((img) => ({
-        url: img.url,
-      })),
+      thumbnail_images: thumbnails.map((t) => ({ url: t.url })),
     };
-    console.log("gif item:", JSON.stringify(item, null, 2));
+
+    if (chat) {
+      item.__typename = "GifItem";
+      item.full_image = { __typename: "GifImage", ...item.full_image };
+      // Same GIF as full_image — the exact one uploaded when picked.
+      item.preview_image = {
+        __typename: "GifImage",
+        url: gif.url,
+        width: gif.width,
+        height: gif.height,
+      };
+      item.thumbnail_images = thumbnails.map((t) => ({
+        __typename: "GifImage",
+        url: t.url,
+        width: t.width,
+        height: t.height,
+      }));
+    }
+
     return item;
   });
 }
@@ -169,20 +116,21 @@ function selectBestMediaForResult(r) {
   const m = r.media?.[0] || {};
 
   // see https://tenor.com/gifapi/documentation#responseobjects-gifformat for reference
-  const mediaCandidates = ["gif", "mediumgif", "tinygif", "nanogif"].map(
-    (key) => mediaObj(m[key]),
+  const variants = ["gif", "mediumgif", "tinygif", "nanogif"].map((key) =>
+    mediaObj(m[key]),
   );
 
   const gif =
-    mediaCandidates.find(
-      (candidate) => candidate.byte_count > 0 && !candidate.size_limit_exceeded,
+    variants.find(
+      (variant) => variant.byte_count > 0 && !variant.size_limit_exceeded,
     ) || EMPTY_GIF;
 
-  const thumbnail_images = mediaCandidates.filter(
-    (candidate) => candidate.byte_count > 0,
+  // Largest-first so thumbnail_images[0] (what tiles show) is the picked GIF.
+  const thumbnails = variants.filter(
+    (variant) => variant.byte_count > 0 && !variant.size_limit_exceeded,
   );
 
-  return { gif, thumbnail_images };
+  return { gif, thumbnails };
 }
 
 function mediaObj(m) {
