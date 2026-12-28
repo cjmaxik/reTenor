@@ -1,5 +1,4 @@
-// NOTE (do not remove yet): dead code on Chrome MV3 — the manifest's MAIN-world
-// entry loads inject.js. May be the only loader on Firefox; verify before deleting.
+// Dead code on Chrome MV3. May be needed for Firefox.
 const s = document.createElement("script");
 s.src = chrome.runtime.getURL("inject.js");
 s.onload = () => s.remove();
@@ -18,17 +17,18 @@ window.addEventListener("message", async (e) => {
   let payload;
   try {
     payload = await chrome.runtime.sendMessage(msg.req);
-  } catch {
-    // sendMessage itself failed (e.g. SW restart race)
+  } catch (e) {
+    console.debug("[reTenor] sendMessage failed:", e);
   }
 
-  // No items = background died mid-flight; retry once before X-only results.
   if (!hasItems(payload)) {
     try {
       await new Promise((r) => setTimeout(r, 500));
       const retry = await chrome.runtime.sendMessage(msg.req);
       if (hasItems(retry)) payload = retry;
-    } catch {}
+    } catch (e) {
+      console.debug("[reTenor] retry sendMessage failed:", e);
+    }
   }
 
   if (!hasItems(payload)) {

@@ -11,7 +11,7 @@
   ],
   "background": {
     "service_worker": "background.js",
-    "scripts": ["background.js"]
+    "scripts": ["gif-shape.js", "background.js"]
   },
   "icons": {
     "16": "icons/icon16.png",
@@ -22,7 +22,7 @@
   "content_scripts": [
     {
       "matches": ["https://x.com/*", "https://twitter.com/*"],
-      "js": ["inject.js"],
+      "js": ["gif-shape.js", "inject.js"],
       "world": "MAIN"
     },
     {

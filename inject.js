@@ -1,4 +1,13 @@
 (function () {
+  const FAV_LIMIT = 25;
+  const FIBER_HOPS_RELAY = 400;
+  const FIBER_HOPS_CHAT = 45;
+  const STATE_HOOKS_CHAT = 35;
+  const TILE_DEPTH = 8;
+  const SCAN_DEBOUNCE_MS = 120;
+  const ENV_PROBE_COOLDOWN_MS = 5000;
+  const BUST_DEBOUNCE_MS = 300;
+
   const pending = new Map();
 
   window.addEventListener("message", (e) => {
@@ -18,12 +27,12 @@
     });
   }
 
-  function matchUrl(url) {
+  function matchUrl(parsed) {
     try {
-      const parsed = new URL(url, location.origin);
+      const path = parsed.pathname;
 
       // Timeline
-      if (url.includes("/gifPickerButtonQuery")) {
+      if (path.includes("/gifPickerButtonQuery")) {
         const variables = JSON.parse(
           parsed.searchParams.get("variables") || "{}",
         );
@@ -39,11 +48,11 @@
       }
 
       // Chat
-      if (url.includes("/GifEnumerateCategoryQuery")) {
+      if (path.includes("/GifEnumerateCategoryQuery")) {
         // Only "trending" is here so far
         return { product: "chat", action: "trending" };
       }
-      if (url.includes("/GifSearchQuery")) {
+      if (path.includes("/GifSearchQuery")) {
         const variables = JSON.parse(
           parsed.searchParams.get("variables") || "{}",
         );
@@ -79,17 +88,761 @@
     return tenor;
   }
 
+  // ---- Favorites ----
+
+  const FAV_KEY = "retenor_favorites";
+
+  // url -> item, from intercepted picker responses
+  const gifRegistry = new Map();
+
+  // Ids from X's own trending feed (before we prepend favorites)
+  const originalFeedIds = new Set();
+
+  function loadFavorites() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(FAV_KEY) || "[]");
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveFavorites(favs) {
+    try {
+      localStorage.setItem(FAV_KEY, JSON.stringify(favs));
+    } catch (e) {
+      console.error("[reTenor] Failed to save favorites:", e);
+      if (e.name === "QuotaExceededError" || e.code === 22) {
+        if (typeof showToast === "function") {
+          showToast("Storage full. Please remove some favorites.", true);
+        }
+      }
+    }
+  }
+
+  function favoriteIds() {
+    return new Set(
+      loadFavorites()
+        .map((f) => f && f.id)
+        .filter(Boolean),
+    );
+  }
+
+  function toggleFavorite(fav) {
+    const favs = loadFavorites();
+    const idx = favs.findIndex((f) => f && f.id === fav.id);
+    if (idx >= 0) {
+      favs.splice(idx, 1);
+      saveFavorites(favs);
+      return false;
+    }
+    if (favs.length >= FAV_LIMIT) {
+      showToast(`Favorites are full (${FAV_LIMIT}). Remove one first.`, true);
+      return null;
+    }
+    favs.unshift(fav);
+    saveFavorites(favs);
+    return true;
+  }
+
+  function favToItem(fav, chat) {
+    const url = fav.url || "";
+    const width = fav.width || 0;
+    const height = fav.height || 0;
+    return buildGifItem({
+      id: fav.id,
+      url,
+      width,
+      height,
+      thumbs: [{ url: fav.thumb || url, width, height }],
+      chat,
+    });
+  }
+
+  async function favoritesPlusTrendingResponse(match, input, init) {
+    const chat = match.product === "chat";
+    const favItems = loadFavorites().map((f) => favToItem(f, chat));
+
+    const tenorPromise = requestTenor(match);
+    let origResponse = {};
+    try {
+      const origFetch = await _fetch(input, init);
+      origResponse = await origFetch.json();
+    } catch {}
+    const tenorResponse = await tenorPromise;
+    const merged = mergeGifs(origResponse, tenorResponse, match);
+
+    const seen = new Set();
+    for (const it of favItems) {
+      if (it.id) seen.add(it.id);
+      const u = it.full_image?.url;
+      if (u) seen.add(u);
+    }
+    const slice = merged?.data?.gif_enumerate_category_slice;
+    const mergedItems = Array.isArray(slice?.items) ? slice.items : [];
+    for (const it of mergedItems)
+      if (it && it.id) originalFeedIds.add(String(it.id));
+    const extra = mergedItems.filter((it) => {
+      const u = it?.full_image?.url;
+      if (!it?.id || seen.has(it.id) || (u && seen.has(u))) return false;
+      seen.add(it.id);
+      if (u) seen.add(u);
+      return true;
+    });
+
+    if (slice) {
+      slice.items = [...favItems, ...extra];
+      registerItems(slice.items);
+      return jsonResponse(merged);
+    }
+
+    const payload = { items: favItems };
+    if (chat) payload.__typename = "GifEnumerateCategorySlice";
+    registerItems(favItems);
+    return jsonResponse({ data: { gif_enumerate_category_slice: payload } });
+  }
+
+  function registerItems(items) {
+    for (const item of items || []) {
+      if (!item || typeof item !== "object") continue;
+      const urls = [];
+      if (item.full_image?.url) urls.push(item.full_image.url);
+      if (item.preview_image?.url) urls.push(item.preview_image.url);
+      for (const t of item.thumbnail_images || []) if (t?.url) urls.push(t.url);
+      for (const u of urls) if (u) gifRegistry.set(u, item);
+    }
+  }
+
+  function registerResultItems(result) {
+    const d = result?.data;
+    if (!d) return;
+    for (const key of ["gif_enumerate_category_slice", "gif_search_slice"]) {
+      const items = d[key]?.items;
+      if (Array.isArray(items)) registerItems(items);
+    }
+  }
+
+  // ---- Cache busting ----
+  // X caches query results in Relay and never refetches when the picker reopens.
+  // After favorites change we rewrite the cached slice via Relay's updater API.
+
+  const SLICE_PREFIX = "client:root:gif_enumerate_category_slice";
+
+  function recordExists(mutator, id) {
+    try {
+      const base = mutator._base;
+      if (base && base._records && base._records.has(id)) return true;
+      const sink = mutator._sink;
+      if (sink && sink._records && sink._records.has(id)) return true;
+    } catch {}
+    return false;
+  }
+
+  function findRelayEnvironment() {
+    const els = document.querySelectorAll("div");
+    for (const el of els) {
+      const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+      if (!fk) continue;
+      let fiber = el[fk];
+      let hops = 0;
+      while (fiber && hops < FIBER_HOPS_RELAY) {
+        for (const obj of [
+          fiber.memoizedProps,
+          fiber.memoizedState,
+          fiber.stateNode,
+        ]) {
+          if (!obj || typeof obj !== "object") continue;
+          let keys;
+          try {
+            keys = Object.keys(obj);
+          } catch {
+            continue;
+          }
+          for (const k of keys) {
+            let v;
+            try {
+              v = obj[k];
+            } catch {
+              continue;
+            }
+            if (
+              v &&
+              typeof v === "object" &&
+              v._store &&
+              v._network &&
+              typeof v.getStore === "function"
+            ) {
+              return v;
+            }
+          }
+        }
+        fiber = fiber.return;
+        hops++;
+      }
+    }
+    return null;
+  }
+
+  let relayEnv = null;
+  let relayShapeWarned = false;
+  let mutatorWarned = false;
+  let chatDispatchWarned = false;
+
+  function warnShape(detail) {
+    console.warn("[reTenor]", detail);
+    showToast("X updated — some reTenor features may not work.", true);
+  }
+
+  function validateRelayEnv(env) {
+    const missing = [];
+    if (typeof env.getStore !== "function") missing.push("getStore");
+    if (typeof env.commitUpdate !== "function") missing.push("commitUpdate");
+    let records = null;
+    try {
+      records = env.getStore()._recordSource._records;
+    } catch {}
+    if (!records) missing.push("store._recordSource._records");
+    if (missing.length && !relayShapeWarned) {
+      relayShapeWarned = true;
+      warnShape(
+        "Relay store shape unrecognized; cache busting may break. Missing: " +
+          missing.join(", "),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  function getRelayEnv() {
+    if (relayEnv && typeof relayEnv.getStore === "function") return relayEnv;
+    relayEnv = findRelayEnvironment();
+    if (relayEnv) validateRelayEnv(relayEnv);
+    return relayEnv;
+  }
+
+  function bustTrendingCache(reason) {
+    const env = getRelayEnv();
+    if (!env) {
+      console.debug("[reTenor] cache bust: no relay environment found");
+      return;
+    }
+    let baseRefs = null;
+    let field = null;
+    try {
+      const store = env.getStore();
+      const records = store._recordSource._records;
+      for (const id of records.keys()) {
+        if (String(id).startsWith(SLICE_PREFIX)) {
+          field = String(id);
+          break;
+        }
+      }
+      if (field) {
+        const rec = records.get(field);
+        baseRefs = (rec && rec.items && rec.items.__refs) || [];
+      }
+    } catch (e) {
+      console.debug("[reTenor] cache bust: base read failed", e);
+    }
+    if (!field || !baseRefs || !baseRefs.length) {
+      console.debug("[reTenor] cache bust: no trending slice in store", field);
+      return;
+    }
+    try {
+      env.commitUpdate(function (store) {
+        const slice = store.get(field);
+        if (!slice) {
+          console.debug("[reTenor] cache bust: slice proxy missing", field);
+          return;
+        }
+        const mutator = slice._mutator;
+        if (typeof mutator?.setLinkedRecordIDs !== "function") {
+          if (!mutatorWarned) {
+            mutatorWarned = true;
+            warnShape(
+              "Relay mutator lacks setLinkedRecordIDs; X store internals may have changed",
+            );
+          }
+          return;
+        }
+        const refs = baseRefs;
+        const favs = loadFavorites();
+        const existing = new Set();
+        for (const id of refs) existing.add(String(id));
+        const favIdSet = new Set();
+        for (const f of favs) if (f && f.id) favIdSet.add(String(f.id));
+        const haveFeed = originalFeedIds.size > 0;
+        const keptRefs = refs.filter((id) => {
+          const s = String(id);
+          if (!haveFeed) return true;
+          return originalFeedIds.has(s) || favIdSet.has(s);
+        });
+        const ordered = [];
+        const placed = new Set();
+        for (const f of favs) {
+          if (!f || !f.id) continue;
+          const id = String(f.id);
+          if (placed.has(id)) continue;
+          placed.add(id);
+          if (!existing.has(id)) {
+            const fullId = "client:" + id + ":full_image";
+            const thumbId = "client:" + id + ":thumbnail_images:0";
+            if (!recordExists(mutator, id)) {
+              mutator.create(id, {
+                __id: id,
+                __typename: "GifItem",
+                id,
+                full_image: { __ref: fullId },
+                thumbnail_images: { __refs: [thumbId] },
+              });
+              mutator.create(fullId, {
+                __id: fullId,
+                __typename: "GifImage",
+                url: f.url || f.thumb || "",
+                width: f.width || 0,
+                height: f.height || 0,
+              });
+              mutator.create(thumbId, {
+                __id: thumbId,
+                __typename: "GifImage",
+                url: f.thumb || f.url || "",
+              });
+            }
+          }
+          ordered.push(id);
+        }
+        const next = [
+          ...ordered,
+          ...keptRefs.filter((id) => !placed.has(String(id))),
+        ];
+        if (
+          next.length === refs.length &&
+          next.every((id, i) => id === refs[i])
+        ) {
+          console.debug("[reTenor] cache bust: nothing to change", reason);
+          return;
+        }
+        mutator.setLinkedRecordIDs(field, "items", next);
+        console.debug(
+          "[reTenor] cache bust: reordered",
+          ordered.length,
+          "favorite(s) to front, slice now",
+          next.length,
+          "items",
+          reason,
+        );
+      });
+    } catch (e) {
+      console.debug("[reTenor] cache bust failed", e);
+    }
+  }
+
+  // ---- Chat cache busting ----
+  // Chat picker holds gifs in a React state hook, not Relay. We reorder it via its dispatcher.
+
+  // Chat gif items carry `originalUrl` (timeline items don't).
+  function findChatGifsDispatch(el) {
+    const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+    if (!fk) return null;
+    let fiber = el[fk];
+    let hops = 0;
+    while (fiber && hops < FIBER_HOPS_CHAT) {
+      let ms = fiber.memoizedState;
+      let hi = 0;
+      while (ms && hi < STATE_HOOKS_CHAT) {
+        hi++;
+        const q = ms.memoizedState;
+        if (
+          q &&
+          typeof q === "object" &&
+          !Array.isArray(q) &&
+          Array.isArray(q.gifs) &&
+          q.gifs.length > 0 &&
+          q.gifs[0] &&
+          typeof q.gifs[0] === "object" &&
+          "originalUrl" in q.gifs[0] &&
+          ms.queue &&
+          typeof ms.queue.dispatch === "function"
+        ) {
+          return ms.queue.dispatch;
+        }
+        ms = ms.next;
+      }
+      fiber = fiber.return;
+      hops++;
+    }
+    return null;
+  }
+
+  function findChatPickerDispatch() {
+    let sawTile = false;
+    for (const dialog of allDialogs()) {
+      const tile = dialog.querySelector('button[aria-label="GIF"]');
+      if (!tile) continue;
+      sawTile = true;
+      const dispatch = findChatGifsDispatch(tile);
+      if (dispatch) return dispatch;
+    }
+    if (sawTile && !chatDispatchWarned) {
+      chatDispatchWarned = true;
+      warnShape(
+        "chat picker found but no gifs state hook; chat cache busting may break",
+      );
+    }
+    return null;
+  }
+
+  function chatSearchActive() {
+    for (const dialog of allDialogs()) {
+      const input = dialog.querySelector(
+        'input[placeholder="Search for GIFs..."]',
+      );
+      if (input && input.value) return true;
+    }
+    return false;
+  }
+
+  function bustChatCache(reason) {
+    if (chatSearchActive()) return;
+    const favs = loadFavorites().filter((f) => f && f.id);
+    const dispatch = findChatPickerDispatch();
+    if (!dispatch) return;
+    const haveFeed = originalFeedIds.size > 0;
+    try {
+      dispatch((prev) => {
+        if (!prev || !Array.isArray(prev.gifs) || !prev.gifs.length)
+          return prev;
+        const favIdSet = new Set();
+        for (const f of favs) favIdSet.add(f.id);
+        const kept = haveFeed
+          ? prev.gifs.filter(
+              (it) => it && (originalFeedIds.has(it.id) || favIdSet.has(it.id)),
+            )
+          : prev.gifs;
+        const placed = new Set();
+        const ordered = [];
+        for (const f of favs) {
+          if (placed.has(f.id)) continue;
+          placed.add(f.id);
+          const g = kept.find((it) => it && it.id === f.id);
+          if (g) ordered.push(g);
+        }
+        const next = ordered.concat(
+          kept.filter((it) => !placed.has(it && it.id)),
+        );
+        if (
+          next.length === prev.gifs.length &&
+          next.every((it, i) => it === prev.gifs[i])
+        ) {
+          return prev;
+        }
+        console.debug(
+          "[reTenor] chat cache bust: moved",
+          ordered.length,
+          "favorite(s) to front,",
+          next.length,
+          "kept,",
+          reason,
+        );
+        return Object.assign({}, prev, { gifs: next });
+      });
+    } catch (e) {
+      console.debug("[reTenor] chat cache bust failed", e);
+    }
+  }
+
+  function debounce(fn, ms) {
+    let timer = 0;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), ms);
+    };
+  }
+  bustTrendingCache = debounce(bustTrendingCache, BUST_DEBOUNCE_MS);
+  bustChatCache = debounce(bustChatCache, BUST_DEBOUNCE_MS);
+
+  // ---- Star overlay ----
+  const STAR_ATTR = "data-retenor-star";
+  const starredHosts = new WeakSet();
+
+  function hasStar(host) {
+    return Boolean(host && host.querySelector(`:scope > [${STAR_ATTR}]`));
+  }
+
+  function isGifUrl(u) {
+    if (!u) return false;
+    if (gifRegistry.has(u)) return true;
+    return (
+      /(^|\.)tenor\.com/i.test(u) ||
+      /pbs\.twimg\.com\/(tweet_video|amplify_video)/.test(u) ||
+      /\.gif(\?|#|$)/i.test(u)
+    );
+  }
+
+  const STAR_CSS =
+    "[data-retenor-star]{opacity:0;pointer-events:none;transition:opacity .12s ease;" +
+    "animation:retenor-star-in .12s ease}" +
+    "@keyframes retenor-star-in{from{opacity:0}to{opacity:1}}" +
+    '[data-retenor-star][data-fav="1"]{opacity:1;pointer-events:auto}' +
+    ".retenor-tile:hover>[data-retenor-star]," +
+    ".retenor-tile:focus-within>[data-retenor-star]{opacity:1;pointer-events:auto}";
+  const styledRoots = new WeakSet();
+  function ensureStarStyles(node) {
+    const root = node.getRootNode ? node.getRootNode() : document;
+    if (styledRoots.has(root)) return;
+    const target =
+      root instanceof ShadowRoot ? root : root.head || root.documentElement;
+    if (!target) return;
+    const style = document.createElement("style");
+    style.setAttribute("data-retenor-star-style", "1");
+    style.textContent = STAR_CSS;
+    target.appendChild(style);
+    styledRoots.add(root);
+  }
+
+  function setStarState(star, isFav) {
+    star.textContent = isFav ? "★" : "☆";
+    star.style.color = isFav ? "#ffd54a" : "rgba(255,255,255,.9)";
+    star.setAttribute("aria-pressed", isFav ? "true" : "false");
+    star.setAttribute("data-fav", isFav ? "1" : "0");
+    star.setAttribute(
+      "aria-label",
+      isFav ? "Remove from favorites" : "Add to favorites",
+    );
+  }
+
+  function attachStar(img, host, favIds) {
+    if (!host || hasStar(host)) return;
+    ensureStarStyles(host);
+
+    const star = document.createElement("div");
+    star.setAttribute(STAR_ATTR, "1");
+    star.setAttribute("role", "button");
+    star.setAttribute("tabindex", "0");
+    star.style.cssText =
+      "position:absolute;top:4px;right:4px;z-index:10;width:22px;height:22px;" +
+      "border-radius:50%;background:rgba(15,20,25,.55);display:flex;" +
+      "align-items:center;justify-content:center;font-size:13px;line-height:1;" +
+      "cursor:pointer;user-select:none;";
+
+    const resolveImg = () => host.querySelector("img") || img;
+    const resolveItem = () => {
+      const current = resolveImg();
+      const url = current?.currentSrc || current?.src || "";
+      return { url, item: gifRegistry.get(url) || null, img: current };
+    };
+
+    const initial = resolveItem();
+    const initialId = initial.item?.id || initial.url;
+    setStarState(star, Boolean(initialId) && favIds.has(initialId));
+
+    const toggle = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const { url, item, img: current } = resolveItem();
+      let fav;
+      if (item) {
+        fav = {
+          id: item.id || url,
+          url: item.full_image?.url || url,
+          width: item.full_image?.width || current?.naturalWidth || 0,
+          height: item.full_image?.height || current?.naturalHeight || 0,
+          thumb: item.thumbnail_images?.[0]?.url || url,
+        };
+      } else {
+        fav = {
+          id: url,
+          url,
+          width: current?.naturalWidth || 0,
+          height: current?.naturalHeight || 0,
+          thumb: url,
+        };
+      }
+      if (!fav.url && !fav.id) return;
+      const added = toggleFavorite(fav);
+      if (added === null) return;
+      setStarState(star, added);
+      showToast(added ? "Added to favorites" : "Removed from favorites");
+      bustTrendingCache(added ? "star add" : "star remove");
+      bustChatCache(added ? "star add" : "star remove");
+    };
+
+    star.addEventListener("click", toggle);
+    star.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggle(e);
+      }
+    });
+
+    starredHosts.add(host);
+    host.appendChild(star);
+  }
+
+  function prepareTile(host, img, favIds) {
+    host.classList.add("retenor-tile");
+    if (getComputedStyle(host).position === "static") {
+      host.style.position = "relative";
+    }
+    attachStar(img, host, favIds);
+  }
+
+  function scanForTiles(root) {
+    const favIds = favoriteIds();
+    for (const img of root.querySelectorAll("img")) {
+      const url = img.currentSrc || img.src;
+      if (!isGifUrl(url)) continue;
+      const host = img.parentElement;
+      if (!host || starredHosts.has(host)) continue;
+      if (hasStar(host)) {
+        starredHosts.add(host);
+        continue;
+      }
+      if (!favIds.has(gifRegistry.get(url)?.id || url)) continue;
+      prepareTile(host, img, favIds);
+    }
+  }
+
+  const boundDialogs = new WeakSet();
+
+  function tileHostFromEvent(e) {
+    for (
+      let el = e.target, depth = 0;
+      el && depth < TILE_DEPTH;
+      el = el.parentElement, depth++
+    ) {
+      if (el.tagName === "IMG" && isGifUrl(el.currentSrc || el.src)) {
+        return el.parentElement;
+      }
+      for (const child of el.children) {
+        if (
+          child.tagName === "IMG" &&
+          isGifUrl(child.currentSrc || child.src)
+        ) {
+          return el;
+        }
+      }
+    }
+    return null;
+  }
+
+  function onTileHover(e) {
+    const host = tileHostFromEvent(e);
+    if (!host || starredHosts.has(host)) return;
+    if (hasStar(host)) {
+      starredHosts.add(host);
+      return;
+    }
+    const img = host.querySelector("img");
+    if (!img || !isGifUrl(img.currentSrc || img.src)) return;
+    prepareTile(host, img, favoriteIds());
+  }
+
+  function bindDialog(dialog) {
+    if (!dialog || boundDialogs.has(dialog)) return;
+    boundDialogs.add(dialog);
+    dialog.addEventListener("mouseover", onTileHover);
+    dialog.addEventListener("focusin", onTileHover);
+  }
+
+  let lastEnvProbe = 0;
+  function probeRelayEnv() {
+    if (relayEnv && typeof relayEnv.getStore === "function") return;
+    const now = Date.now();
+    if (now - lastEnvProbe < ENV_PROBE_COOLDOWN_MS) return;
+    lastEnvProbe = now;
+    getRelayEnv();
+  }
+
+  let scanTimer = 0;
+  function queueScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = 0;
+      const dialogs = allDialogs();
+      if (dialogs.length) probeRelayEnv();
+      for (const d of dialogs) {
+        bindDialog(d);
+        scanForTiles(d);
+      }
+      bustChatCache("display");
+    }, SCAN_DEBOUNCE_MS);
+  }
+
+  const bodyObserver = new MutationObserver(queueScan);
+  bodyObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+  });
+
+  const onLoad = (e) => {
+    const t = e.target;
+    if (t && t.tagName === "IMG" && t.closest('[role="dialog"]')) queueScan();
+  };
+  document.addEventListener("load", onLoad, true);
+
+  // ---- Shadow DOM ----
+  const shadowRoots = new Set();
+  const shadowObserver = new MutationObserver(queueScan);
+
+  function watchShadowRoot(sr) {
+    if (!sr || shadowRoots.has(sr)) return;
+    shadowRoots.add(sr);
+    shadowObserver.observe(sr, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["src"],
+    });
+    queueScan();
+  }
+
+  function collectDialogs(root, out) {
+    for (const d of root.querySelectorAll('[role="dialog"]')) out.push(d);
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) collectDialogs(el.shadowRoot, out);
+    }
+  }
+
+  function allDialogs() {
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')];
+    for (const sr of shadowRoots) collectDialogs(sr, dialogs);
+    return [...new Set(dialogs)];
+  }
+
+  function collectShadowRoots(root) {
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) {
+        watchShadowRoot(el.shadowRoot);
+        collectShadowRoots(el.shadowRoot);
+      }
+    }
+  }
+
+  const origAttachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (init) {
+    const sr = origAttachShadow.call(this, init);
+    watchShadowRoot(sr);
+    return sr;
+  };
+  collectShadowRoots(document);
+
+  // ---- Cleanup ----
+  window.addEventListener("beforeunload", () => {
+    bodyObserver.disconnect();
+    shadowObserver.disconnect();
+    document.removeEventListener("load", onLoad, true);
+  });
+
   // ---- Big-GIF upload fallback ----
-  // X's backend fetches picker GIFs from source_url and fails on large ones.
-  // Let X try natively; if its STATUS polls report failed, upload the bytes ourselves (chunked) and answer the polls with our status.
+  // X's backend fails on large GIFs; if native upload fails, we upload chunked.
   const UPLOAD_HOST = "upload.x.com";
-  // Twitter's public web bearer, retrieved from X's own authenticated requests.
   let bearerToken = null;
 
-  function getBearer(url, headers) {
-    if (bearerToken || !headers) return;
+  function getBearer(parsed, headers) {
+    if (bearerToken || !headers || !parsed) return;
     try {
-      const host = new URL(url, location.origin).hostname;
+      const host = parsed.hostname;
       if (!/(^|\.)x\.com$/.test(host) && !/(^|\.)twitter\.com$/.test(host))
         return;
       const value = new Headers(headers).get("authorization");
@@ -118,14 +871,6 @@
     return h;
   }
 
-  function isUploadUrl(url) {
-    try {
-      return new URL(url, location.origin).host === UPLOAD_HOST;
-    } catch {
-      return false;
-    }
-  }
-
   function isTenorGif(u) {
     try {
       const host = new URL(u).host;
@@ -135,7 +880,6 @@
     }
   }
 
-  // Chunked upload; resolves with the FINALIZE JSON. onMediaId fires as soon as the media_id is known, so in-flight STATUS polls can be answered.
   async function uploadAsFile(sourceUrl, onMediaId) {
     const base = `https://${UPLOAD_HOST}/i/media/upload.json`;
     const headers = uploadHeaders();
@@ -182,7 +926,6 @@
     });
   }
 
-  // Toasts ride X's own Sonner Toaster: DFS the React tree once for the mounted Toaster (props.toastOptions) and push into its toasts state.
   let toasterDispatch = null;
   let toasterId = null;
   let toastSeq = 0;
@@ -260,7 +1003,6 @@
     fallbackToast(text, isError);
   }
 
-  // Minimal toast for when X's Toaster can't be reached.
   function fallbackToast(text, isError) {
     const el = document.createElement("div");
     el.textContent = `reTenor: ${text}`;
@@ -273,9 +1015,7 @@
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  // In-flight uploads: media_id -> state; removed once terminal.
   const nativeUploads = new Map();
-  // Dead native media_id -> replacement media_id, for send-time swapping.
   const replacements = new Map();
 
   function pendingResponse(mediaId) {
@@ -317,11 +1057,14 @@
   const _fetch = window.fetch;
   window.fetch = async function (input, init) {
     const url = input.url || input.href || String(input);
-    getBearer(url, init?.headers ?? input?.headers);
+    let parsed = null;
+    try {
+      parsed = new URL(url, location.origin);
+    } catch {}
+    getBearer(parsed, init?.headers ?? input?.headers);
 
-    if (isUploadUrl(url)) {
+    if (parsed && parsed.host === UPLOAD_HOST) {
       try {
-        const parsed = new URL(url, location.origin);
         const command = parsed.searchParams.get("command");
 
         if (command === "INIT") {
@@ -331,7 +1074,6 @@
             sourceUrl ? sourceUrl.slice(0, 70) : "(no source_url)",
           );
           if (sourceUrl && isTenorGif(sourceUrl)) {
-            // Register before returning so no STATUS poll can slip past it.
             const res = await _fetch.apply(this, arguments);
             try {
               const j = await res.clone().json();
@@ -377,7 +1119,6 @@
                 json && json.processing_info && json.processing_info.state;
               console.debug("[reTenor] STATUS", mediaId, "->", state);
               if (state === "failed") {
-                // Take over; keep answering so the app never sees the failure.
                 console.debug(
                   "[reTenor] STATUS",
                   mediaId,
@@ -391,8 +1132,6 @@
               return res;
             }
 
-            // While uploading, answer pending (STATUS on an unfinalized id 404s!);
-            // after finalize, mirror our upload's status — its body carries our media_id, so the app adopts it.
             if (entry.error) {
               console.debug(
                 "[reTenor] STATUS",
@@ -408,7 +1147,7 @@
               );
             }
             if (entry.fin && entry.fallbackMediaId) {
-              const mirror = new URL(url, location.origin);
+              const mirror = new URL(parsed);
               mirror.searchParams.set("media_id", entry.fallbackMediaId);
               const r = await _fetch(mirror.toString(), {
                 method: "GET",
@@ -447,8 +1186,6 @@
       }
     }
 
-    // The composer keeps the media id from INIT even after our takeover;
-    // swap dead ids for their replacements in outgoing request bodies.
     if (typeof init?.body === "string" && replacements.size) {
       let next = init.body;
       for (const [dead, live] of replacements) {
@@ -460,27 +1197,26 @@
       }
     }
 
-    const match = matchUrl(url);
+    const match = parsed && matchUrl(parsed);
     if (!match) return _fetch(input, init);
 
-    // Kick off the Tenor fetch in parallel with X's own request
+    if (match.action === "trending") {
+      return favoritesPlusTrendingResponse(match, input, init);
+    }
+
     const tenorPromise = requestTenor(match);
 
-    // X request failed (e.g. CF challenge) — keep Tenor-only results
     let origResponse = {};
     try {
       const origFetch = await _fetch(input, init);
       origResponse = await origFetch.json();
-    } catch {}
+    } catch (e) {
+      console.debug("[reTenor] search: X fetch threw", e);
+    }
 
     const tenorResponse = await tenorPromise;
     const result = mergeGifs(origResponse, tenorResponse, match);
-
-    const text = JSON.stringify(result);
-    return new Response(text, {
-      status: 200,
-      statusText: "OK",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-    });
+    registerResultItems(result);
+    return jsonResponse(result);
   };
 })();

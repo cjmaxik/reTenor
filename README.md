@@ -1,6 +1,8 @@
 # reTenorX for X/Twitter
 
 - Adds Tenor GIFs back to X/Twitter search alongside the native ones.
+- Adds more GIFs to the search results (250 vs 50).
+- Adds the ability to pin favorite GIFs.
 - Makes the best effort to use the most high-quality one.
 - Uploads the GIF directly if native picker fails.
 
@@ -25,6 +27,7 @@ For now, the extension is not available in Chrome or Firefox stores. Download th
 ## Limitations
 
 1. Only supports the new verison of X frontend.
+2. Favorites might require a page reload to properly show in UI.
 
 ## Original extension
 

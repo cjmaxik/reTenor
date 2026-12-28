@@ -1,7 +1,10 @@
+// Firefox preloads gif-shape.js via background.scripts; Chrome's service worker imports it here.
+if (typeof buildGifItem !== "function") importScripts("gif-shape.js");
+
 const TENOR_API_URL = "https://api.tenor.com/v1";
 const TENOR_API_KEY = "3Z0688EVWYKH";
-const TENOR_PAGE_LIMIT = "50"; // Tenor caps pages at 50 results
-const TENOR_PAGES = 5; // pages to preload per request; X's picker never paginates on its own
+const TENOR_PAGE_LIMIT = "50";
+const TENOR_PAGES = 5;
 const EMPTY_GIF = {
   url: "",
   width: 0,
@@ -11,8 +14,7 @@ const EMPTY_GIF = {
   still_image_url: "",
 };
 
-// X rejects GIF uploads over 15 MiB (maxFileSizeExceeded on INIT).
-const FILE_SIZE_LIMIT = 15728640;
+const FILE_SIZE_LIMIT = 15728640; // 15 MiB
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.product !== "chat" && msg?.product !== "timeline") return;
@@ -40,7 +42,7 @@ async function fetchTenorSearch(query) {
       const res = await fetch(`${TENOR_API_URL}/search?${params}`);
       data = await res.json();
     } catch {
-      break; // keep whatever pages we already have
+      break;
     }
 
     const results = data.results || [];
@@ -66,7 +68,6 @@ async function fetchGifResponse(product, action, query) {
   const slice = trending ? "gif_enumerate_category_slice" : "gif_search_slice";
   const payload = { items };
 
-  // Chat slices carry __typename; timeline slices don't
   if (product === "chat") {
     payload.__typename = trending
       ? "GifEnumerateCategorySlice"
@@ -80,35 +81,14 @@ function transformGifItems(tenor, chat) {
   return (tenor.results || []).map((r) => {
     const { gif, thumbnails } = selectBestMediaForResult(r);
 
-    const item = {
-      full_image: {
-        url: gif.url,
-        width: gif.width,
-        height: gif.height,
-      },
+    return buildGifItem({
       id: `tenor_${r.id}`,
-      thumbnail_images: thumbnails.map((t) => ({ url: t.url })),
-    };
-
-    if (chat) {
-      item.__typename = "GifItem";
-      item.full_image = { __typename: "GifImage", ...item.full_image };
-      // Same GIF as full_image — the exact one uploaded when picked.
-      item.preview_image = {
-        __typename: "GifImage",
-        url: gif.url,
-        width: gif.width,
-        height: gif.height,
-      };
-      item.thumbnail_images = thumbnails.map((t) => ({
-        __typename: "GifImage",
-        url: t.url,
-        width: t.width,
-        height: t.height,
-      }));
-    }
-
-    return item;
+      url: gif.url,
+      width: gif.width,
+      height: gif.height,
+      thumbs: thumbnails,
+      chat,
+    });
   });
 }
 
@@ -125,7 +105,6 @@ function selectBestMediaForResult(r) {
       (variant) => variant.byte_count > 0 && !variant.size_limit_exceeded,
     ) || EMPTY_GIF;
 
-  // Largest-first so thumbnail_images[0] (what tiles show) is the picked GIF.
   const thumbnails = variants.filter(
     (variant) => variant.byte_count > 0 && !variant.size_limit_exceeded,
   );
