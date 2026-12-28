@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "reTenorX",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "description": "Adds Tenor back to X/Twitter GIF search and chat.",
   "permissions": [],
   "host_permissions": [
